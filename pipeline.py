@@ -27,6 +27,9 @@ from config import (
     CLASSIFIER_ENGINE_PATH,
     CLASSIFIER_INPUT_SIZE,
     CLASSIFIER_LABELS_PATH,
+    CLASSIFIER_CACHE_TTL_SEC,
+    CLASSIFIER_MAX_PER_FRAME,
+    CLASSIFIER_MIN_INTERVAL_SEC,
     CLASSIFIER_MIN_CONFIDENCE,
     CLASSIFIER_MODEL_PATH,
     CLASSIFIER_OPERATE_ON_CLASS_IDS,
@@ -34,6 +37,7 @@ from config import (
     DETECTOR_CONFIDENCE_THRESHOLD,
     DETECTOR_CUSTOM_LIB_PATH,
     DETECTOR_ENGINE_PATH,
+    DETECTOR_KEEP_CLASS_IDS,
     DETECTOR_INFER_DIMS,
     DETECTOR_INTERVAL,
     DETECTOR_LABELS_PATH,
@@ -63,6 +67,11 @@ from config import (
     TILER_HEIGHT,
     TILER_ROWS,
     TILER_WIDTH,
+    TRACKER_CONFIG_FILE,
+    TRACKER_ENABLE,
+    TRACKER_HEIGHT,
+    TRACKER_LIB_FILE,
+    TRACKER_WIDTH,
     VEHICLE_CLASS_IDS,
 )
 
@@ -145,6 +154,24 @@ class SharedFrame:
             if self._updated_at == 0.0:
                 return None
             return time.time() - self._updated_at
+
+
+class SharedBgrFrame:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._frame: Optional[np.ndarray] = None
+        self._updated_at = 0.0
+
+    def set_frame(self, frame_bgr: np.ndarray):
+        with self._lock:
+            self._frame = frame_bgr.copy()
+            self._updated_at = time.time()
+
+    def get_frame(self) -> Optional[np.ndarray]:
+        with self._lock:
+            if self._frame is None:
+                return None
+            return self._frame.copy()
 
 
 class FpsMeter:
@@ -368,6 +395,19 @@ def resolve_label(label_map, class_id):
     return label_map.get(str(class_id), f"class_{class_id}")
 
 
+RULE_COLOR_BY_CLASS_ID = {
+    2: {"name": "green", "bgr": (40, 180, 40)},
+    3: {"name": "purple", "bgr": (180, 60, 200)},
+    5: {"name": "orange", "bgr": (220, 140, 30)},
+    7: {"name": "blue", "bgr": (30, 120, 220)},
+}
+DEFAULT_RULE_COLOR = {"name": "green", "bgr": (40, 180, 40)}
+
+
+def rule_color_for_class(class_id):
+    return RULE_COLOR_BY_CLASS_ID.get(int(class_id), DEFAULT_RULE_COLOR)
+
+
 def clamp_bbox(left, top, width, height, frame_w, frame_h):
     x1 = max(0, left)
     y1 = max(0, top)
@@ -455,7 +495,7 @@ class DetectionBatchLogger:
         return len(batch)
 
 
-def make_detection_record(class_name, rect, cam_idx, confidence, track_id=""):
+def make_detection_record(class_name, rect, cam_idx, confidence, track_id="", brand="", color=""):
     type_name = str(class_name or "object").strip().lower() or "object"
     left = float(rect.left)
     top = float(rect.top)
@@ -464,8 +504,8 @@ def make_detection_record(class_name, rect, cam_idx, confidence, track_id=""):
     record = {
         "timestamp": utc_timestamp(),
         "type": type_name,
-        "color": "",
-        "brand": "",
+        "color": "" if color is None else str(color),
+        "brand": "" if brand is None else str(brand),
         "x": left,
         "y": top,
         "width": width,
@@ -509,7 +549,14 @@ def build_detector_config() -> str:
         "network-type=0",
         f"num-detected-classes={DETECTOR_NUM_CLASSES}",
         f"cluster-mode={DETECTOR_CLUSTER_MODE}",
+        "maintain-aspect-ratio=1",
+        "workspace-size=1024",
     ]
+
+    keep_class_ids = {int(class_id) for class_id in DETECTOR_KEEP_CLASS_IDS if 0 <= int(class_id) < DETECTOR_NUM_CLASSES}
+    if keep_class_ids:
+        filter_out_ids = [str(class_id) for class_id in range(DETECTOR_NUM_CLASSES) if class_id not in keep_class_ids]
+        lines.append(f"filter-out-class-ids={';'.join(filter_out_ids)}")
 
     if not model_is_engine:
         lines.insert(4, f"onnx-file={model_path}")
@@ -549,10 +596,14 @@ class CombinedDeepStreamPipeline:
         self._stop_event = threading.Event()
         self.shared_frame = SharedFrame()
         self.camera_frames = [SharedFrame() for _ in RTSP_URLS]
+        self.camera_bgr_frames = [SharedBgrFrame() for _ in RTSP_URLS]
         self._fps_meters = {f"cam{i}": FpsMeter() for i in range(len(RTSP_URLS))}
         self._mosaic_fps = FpsMeter()
         self._source_bins = {}
         self._mux_sinkpads = {}
+        self._classifier_cache = {}
+        self._classifier_cache_lock = threading.Lock()
+        self._classifier_lock = threading.Lock()
         self._detection_logger = DetectionBatchLogger(
             DETECTION_LOG_API_URL,
             JETSON_ID,
@@ -704,7 +755,8 @@ class CombinedDeepStreamPipeline:
         if not self.classifier.enabled or crop_bgr.size == 0:
             return None, None
         tensor = preprocess_classifier(crop_bgr, self.classifier.nchw_size(CLASSIFIER_INPUT_SIZE))
-        outputs = self.classifier.run(tensor)
+        with self._classifier_lock:
+            outputs = self.classifier.run(tensor)
         if not outputs:
             return None, None
         logits = outputs[0]
@@ -716,8 +768,66 @@ class CombinedDeepStreamPipeline:
         brand_name = self._classifier_labels.get(str(brand_id), f"class_{brand_id}")
         return brand_name, confidence
 
-    def _queue_detection_log(self, class_name, rect, cam_idx, confidence, track_id=""):
-        record = make_detection_record(class_name, rect, cam_idx, confidence, track_id=track_id)
+    def _tracked_object_id(self, obj_meta):
+        object_id = getattr(obj_meta, "object_id", None)
+        if object_id is None:
+            return None
+        try:
+            object_id = int(object_id)
+        except (TypeError, ValueError):
+            return None
+        untracked_id = getattr(pyds, "UNTRACKED_OBJECT_ID", None)
+        if untracked_id is not None and object_id == int(untracked_id):
+            return None
+        if object_id < 0 or object_id >= 0xFFFFFFFFFFFFFFFE:
+            return None
+        return object_id
+
+    def _classifier_cache_get(self, cache_key):
+        now = time.time()
+        with self._classifier_cache_lock:
+            item = self._classifier_cache.get(cache_key)
+        if not item:
+            return None, None, False
+        age = now - item["classified_at"]
+        if age <= max(0.0, CLASSIFIER_CACHE_TTL_SEC):
+            return item["brand"], item["confidence"], True
+        if age < max(0.0, CLASSIFIER_MIN_INTERVAL_SEC):
+            return item["brand"], item["confidence"], True
+        return item["brand"], item["confidence"], False
+
+    def _classifier_cache_set(self, cache_key, brand, confidence):
+        with self._classifier_cache_lock:
+            self._classifier_cache[cache_key] = {
+                "brand": brand,
+                "confidence": confidence,
+                "classified_at": time.time(),
+            }
+
+    def _classifier_cache_prune(self):
+        now = time.time()
+        max_age = max(CLASSIFIER_CACHE_TTL_SEC, CLASSIFIER_MIN_INTERVAL_SEC, 1.0) * 3.0
+        with self._classifier_cache_lock:
+            if not self._classifier_cache:
+                return
+            stale_keys = [
+                key
+                for key, item in self._classifier_cache.items()
+                if now - item.get("classified_at", 0.0) > max_age
+            ]
+            for key in stale_keys:
+                self._classifier_cache.pop(key, None)
+
+    def _queue_detection_log(self, class_name, rect, cam_idx, confidence, track_id="", brand="", color=""):
+        record = make_detection_record(
+            class_name,
+            rect,
+            cam_idx,
+            confidence,
+            track_id=track_id,
+            brand=brand,
+            color=color,
+        )
         self._detection_logger.add(record)
 
     def _log_worker(self):
@@ -735,6 +845,7 @@ class CombinedDeepStreamPipeline:
     def _render_objects(self, frame_bgr: np.ndarray, frame_meta) -> np.ndarray:
         frame_h, frame_w = frame_bgr.shape[:2]
         l_obj = frame_meta.obj_meta_list
+        classified_this_frame = 0
         while l_obj is not None:
             try:
                 obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
@@ -756,21 +867,30 @@ class CombinedDeepStreamPipeline:
                 l_obj = l_obj.next
                 continue
 
-            if class_id in self._classify_class_ids:
-                crop = frame_bgr[y1:y2, x1:x2]
-                brand, confidence = self._classify_crop(crop)
-            else:
-                brand, confidence = None, None
+            track_id = self._tracked_object_id(obj_meta)
+            brand, confidence = None, None
+            if class_id in self._classify_class_ids and track_id is not None:
+                cache_key = (int(frame_meta.source_id), track_id)
+                brand, confidence, cache_valid = self._classifier_cache_get(cache_key)
+                if not cache_valid and classified_this_frame < max(0, CLASSIFIER_MAX_PER_FRAME):
+                    crop = frame_bgr[y1:y2, x1:x2]
+                    brand, confidence = self._classify_crop(crop)
+                    self._classifier_cache_set(cache_key, brand, confidence)
+                    classified_this_frame += 1
 
-            self._queue_detection_log(class_name, rect, int(frame_meta.source_id), confidence, getattr(obj_meta, "object_id", ""))
+            rule_color = rule_color_for_class(class_id)
+            color = rule_color["bgr"]
+            color_name = rule_color["name"]
 
-            color = (40, 180, 40)
-            if class_id == 7:
-                color = (30, 120, 220)
-            elif class_id == 5:
-                color = (220, 140, 30)
-            elif class_id == 3:
-                color = (180, 60, 200)
+            self._queue_detection_log(
+                class_name,
+                rect,
+                int(frame_meta.source_id),
+                confidence,
+                track_id="" if track_id is None else track_id,
+                brand=brand or "",
+                color=color_name,
+            )
 
             label = f"{class_name}"
             if brand:
@@ -783,6 +903,7 @@ class CombinedDeepStreamPipeline:
 
             l_obj = l_obj.next
 
+        self._classifier_cache_prune()
         return frame_bgr
 
     def _on_camera_sample(self, sink, cam_idx: int):
@@ -823,6 +944,7 @@ class CombinedDeepStreamPipeline:
 
             fps = self._fps_meters[f"cam{cam_idx}"].tick()
             frame_bgr = self._overlay_fps(frame_bgr, fps, f"Cam{cam_idx + 1}")
+            self.camera_bgr_frames[cam_idx].set_frame(frame_bgr)
             jpg = encode_jpeg(frame_bgr)
             if jpg:
                 self.camera_frames[cam_idx].set_jpeg(jpg)
@@ -836,17 +958,13 @@ class CombinedDeepStreamPipeline:
 
     def _build_mosaic(self) -> Optional[bytes]:
         frames = []
-        for idx, shared in enumerate(self.camera_frames):
-            jpeg = shared.get_jpeg()
-            if not jpeg:
+        for idx, shared in enumerate(self.camera_bgr_frames):
+            frame = shared.get_frame()
+            if frame is None:
                 empty = np.zeros((MUX_HEIGHT, MUX_WIDTH, 3), dtype=np.uint8)
                 draw_label(empty, f"Cam{idx + 1} waiting", 12, 40, (80, 80, 80))
                 frames.append(empty)
                 continue
-            arr = np.frombuffer(jpeg, dtype=np.uint8)
-            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-            if frame is None:
-                frame = np.zeros((MUX_HEIGHT, MUX_WIDTH, 3), dtype=np.uint8)
             frames.append(frame)
 
         if not frames:
@@ -919,6 +1037,21 @@ class CombinedDeepStreamPipeline:
         pgie.set_property("config-file-path", infer_config_path)
         self.pipeline.add(pgie)
 
+        tracker = None
+        if TRACKER_ENABLE:
+            tracker = make_element("nvtracker", "object-tracker")
+            tracker.set_property("tracker-width", TRACKER_WIDTH)
+            tracker.set_property("tracker-height", TRACKER_HEIGHT)
+            if TRACKER_LIB_FILE:
+                tracker.set_property("ll-lib-file", TRACKER_LIB_FILE)
+            if TRACKER_CONFIG_FILE:
+                tracker.set_property("ll-config-file", TRACKER_CONFIG_FILE)
+            try:
+                tracker.set_property("enable-batch-process", 1)
+            except Exception:
+                pass
+            self.pipeline.add(tracker)
+
         pre_osd_conv = make_element("nvvideoconvert", "pre-osd-converter")
         pre_osd_caps = make_element("capsfilter", "pre-osd-caps")
         pre_osd_caps.set_property("caps", Gst.Caps.from_string("video/x-raw(memory:NVMM), format=RGBA"))
@@ -937,7 +1070,12 @@ class CombinedDeepStreamPipeline:
 
         if not streammux.link(pgie):
             raise RuntimeError("Failed to link streammux -> pgie")
-        if not pgie.link(pre_osd_conv):
+        if tracker is not None:
+            if not pgie.link(tracker):
+                raise RuntimeError("Failed to link pgie -> tracker")
+            if not tracker.link(pre_osd_conv):
+                raise RuntimeError("Failed to link tracker -> pre-osd-converter")
+        elif not pgie.link(pre_osd_conv):
             raise RuntimeError("Failed to link pgie -> pre-osd-converter")
         if not pre_osd_conv.link(pre_osd_caps):
             raise RuntimeError("Failed to link pre-osd-converter -> pre-osd-caps")
@@ -1128,40 +1266,40 @@ def create_app():
             media_type="multipart/x-mixed-replace; boundary=frame",
         )
 
-        @app.get("/api/logs/detect")
-        def detect_logs_json():
-                pipeline = state["pipeline"]
-                if not pipeline:
-                        return JSONResponse({"error": "pipeline not started"}, status_code=400)
-                return JSONResponse(pipeline.get_detection_logs())
+    @app.get("/api/logs/detect")
+    def detect_logs_json():
+        pipeline = state["pipeline"]
+        if not pipeline:
+            return JSONResponse({"error": "pipeline not started"}, status_code=400)
+        return JSONResponse(pipeline.get_detection_logs())
 
-        @app.get("/logs/detect", response_class=HTMLResponse)
-        def detect_logs_page():
-                pipeline = state["pipeline"]
-                if not pipeline:
-                        return HTMLResponse("<html><body><h3>pipeline not started</h3></body></html>", status_code=400)
-                snapshot = pipeline.get_detection_logs()
-                rows = []
-                for item in reversed(snapshot.get("recent", [])):
-                        rows.append(
-                                "<tr>"
-                                "<td>{timestamp}</td><td>{camera_id}</td><td>{type}</td><td>{x:.1f}</td><td>{y:.1f}</td>"
-                                "<td>{width:.1f}</td><td>{height:.1f}</td><td>{brand}</td><td>{color}</td><td>{track_id}</td>"
-                                "</tr>".format(
-                                        timestamp=item.get("timestamp", ""),
-                                        camera_id=item.get("camera_id", ""),
-                                        type=item.get("type", ""),
-                                        x=float(item.get("x", 0.0)),
-                                        y=float(item.get("y", 0.0)),
-                                        width=float(item.get("width", 0.0)),
-                                        height=float(item.get("height", 0.0)),
-                                        brand=item.get("brand", ""),
-                                        color=item.get("color", ""),
-                                        track_id=item.get("track_id", ""),
-                                )
-                        )
-                table_rows = "".join(rows) or "<tr><td colspan='10'>No detections yet</td></tr>"
-                return f"""
+    @app.get("/logs/detect", response_class=HTMLResponse)
+    def detect_logs_page():
+        pipeline = state["pipeline"]
+        if not pipeline:
+            return HTMLResponse("<html><body><h3>pipeline not started</h3></body></html>", status_code=400)
+        snapshot = pipeline.get_detection_logs()
+        rows = []
+        for item in reversed(snapshot.get("recent", [])):
+            rows.append(
+                "<tr>"
+                "<td>{timestamp}</td><td>{camera_id}</td><td>{type}</td><td>{x:.1f}</td><td>{y:.1f}</td>"
+                "<td>{width:.1f}</td><td>{height:.1f}</td><td>{brand}</td><td>{color}</td><td>{track_id}</td>"
+                "</tr>".format(
+                    timestamp=item.get("timestamp", ""),
+                    camera_id=item.get("camera_id", ""),
+                    type=item.get("type", ""),
+                    x=float(item.get("x", 0.0)),
+                    y=float(item.get("y", 0.0)),
+                    width=float(item.get("width", 0.0)),
+                    height=float(item.get("height", 0.0)),
+                    brand=item.get("brand", ""),
+                    color=item.get("color", ""),
+                    track_id=item.get("track_id", ""),
+                )
+            )
+        table_rows = "".join(rows) or "<tr><td colspan='10'>No detections yet</td></tr>"
+        return f"""
 <!doctype html>
 <html>
 <head>
@@ -1242,4 +1380,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

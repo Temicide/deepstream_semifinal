@@ -67,3 +67,6 @@ Detected objects are batched and posted to `http://10.0.11.153:8080/api/v1/raw_d
 - The classifier labels file is `models/labels.json`.
 - If your detector is a YOLO variant with raw outputs, set the custom parser values in `config.py`.
 - If `/video/mosaic` stays blank, check `/health` and `/logs/detect` first. The app now keeps a recent detection buffer and reports sender errors on the log page.
+- FPS-oriented defaults use `416x416` detector input, `interval=1`, vehicle-only class filtering, FP16, and `nvtracker` for stable object IDs.
+- Classification is cached by tracked object ID. Tune with `DEEPSTREAM_CLASSIFIER_CACHE_TTL_SEC`, `DEEPSTREAM_CLASSIFIER_MIN_INTERVAL_SEC`, and `DEEPSTREAM_CLASSIFIER_MAX_PER_FRAME`.
+- Rule-based color is class-based and deterministic; the DeepStream sample vehicle color classifier is not enabled.
