@@ -868,25 +868,26 @@ class CombinedDeepStreamPipeline:
                 continue
 
             track_id = self._tracked_object_id(obj_meta)
-            brand, confidence = None, None
+            brand, brand_confidence = None, None
             if class_id in self._classify_class_ids and track_id is not None:
                 cache_key = (int(frame_meta.source_id), track_id)
-                brand, confidence, cache_valid = self._classifier_cache_get(cache_key)
+                brand, brand_confidence, cache_valid = self._classifier_cache_get(cache_key)
                 if not cache_valid and classified_this_frame < max(0, CLASSIFIER_MAX_PER_FRAME):
                     crop = frame_bgr[y1:y2, x1:x2]
-                    brand, confidence = self._classify_crop(crop)
-                    self._classifier_cache_set(cache_key, brand, confidence)
+                    brand, brand_confidence = self._classify_crop(crop)
+                    self._classifier_cache_set(cache_key, brand, brand_confidence)
                     classified_this_frame += 1
 
             rule_color = rule_color_for_class(class_id)
             color = rule_color["bgr"]
             color_name = rule_color["name"]
+            detection_confidence = getattr(obj_meta, "confidence", None)
 
             self._queue_detection_log(
                 class_name,
                 rect,
                 int(frame_meta.source_id),
-                confidence,
+                detection_confidence,
                 track_id="" if track_id is None else track_id,
                 brand=brand or "",
                 color=color_name,
@@ -894,9 +895,9 @@ class CombinedDeepStreamPipeline:
 
             label = f"{class_name}"
             if brand:
-                label += f" | {brand} {confidence:.2f}"
-            elif confidence is not None:
-                label += f" | {confidence:.2f}"
+                label += f" | {brand} {brand_confidence:.2f}"
+            elif brand_confidence is not None:
+                label += f" | {brand_confidence:.2f}"
 
             cv2.rectangle(frame_bgr, (x1, y1), (x2, y2), color, 2)
             draw_label(frame_bgr, label, x1, y1, color)
